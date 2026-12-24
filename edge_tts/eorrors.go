@@ -1,6 +1,9 @@
 package edge_tts
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Errors for the Edge TTS project.
 
@@ -17,3 +20,18 @@ var NoAudioReceived = errors.New("no audio received from the server")
 
 // WebSocketError error for WebSocket errors
 var WebSocketError = errors.New("WebSocket error occurred")
+
+// HandshakeError 表示 WebSocket 握手被服务器拒绝（非 101 响应）。
+// StatusCode 为 HTTP 状态码，常见 403（时钟偏差/令牌失效）、429（限流）、5xx。
+type HandshakeError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *HandshakeError) Error() string {
+	return fmt.Sprintf("websocket handshake failed: http status %d: %v", e.StatusCode, e.Err)
+}
+
+func (e *HandshakeError) Unwrap() error {
+	return e.Err
+}

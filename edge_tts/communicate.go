@@ -276,7 +276,7 @@ func SetReceiveTimeout(receiveTimeout int) CommunicateOption {
 	}
 }
 
-func (c *Communicate) newWebSocketConn() (*websocket.Conn, error) {
+func (c *Communicate) newWebSocketConn(ctx context.Context) (*websocket.Conn, error) {
 	dialer := &websocket.Dialer{
 		Proxy:             http.ProxyFromEnvironment,
 		HandshakeTimeout:  45 * time.Second,
@@ -301,14 +301,22 @@ func (c *Communicate) newWebSocketConn() (*websocket.Conn, error) {
 		header.Set("Cookie", fmt.Sprintf("muid=%s;", strings.ToUpper(hex.EncodeToString(muid))))
 	}
 
-	dialCtx, dialContextCancel := context.WithTimeout(context.Background(), time.Duration(c.receiveTimeout)*time.Second)
+	dialCtx, dialContextCancel := context.WithTimeout(ctx, time.Duration(c.receiveTimeout)*time.Second)
 	defer func() {
 		dialContextCancel()
 	}()
 
 	reqUrl := fmt.Sprintf("%s&Sec-MS-GEC=%s&Sec-MS-GEC-Version=%s&ConnectionId=%s", WSS_URL, GenerateSecMSGec(), SEC_MS_GEC_VERSION, connectID())
-	conn, _, err := dialer.DialContext(dialCtx, reqUrl, header)
+	conn, resp, err := dialer.DialContext(dialCtx, reqUrl, header)
 	if err != nil {
+		if resp != nil {
+			// 握手失败时响应仍带 Date 头，可用于校正本机时钟偏差（Sec-MS-GEC 校验依赖时钟）
+			_ = HandleClientResponseError(resp)
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, &HandshakeError{StatusCode: resp.StatusCode, Err: err}
+		}
 		return nil, err
 	}
 
@@ -316,20 +324,35 @@ func (c *Communicate) newWebSocketConn() (*websocket.Conn, error) {
 }
 
 func (c *Communicate) Stream() ([]byte, error) {
-	conn, err := c.newWebSocketConn()
+	return c.StreamContext(context.Background())
+}
+
+// StreamContext 与 Stream 相同，但遵守 ctx 的取消与截止时间；ctx 到期时关闭连接并返回 ctx.Err()。
+func (c *Communicate) StreamContext(ctx context.Context) ([]byte, error) {
+	conn, err := c.newWebSocketConn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
+	// ctx 结束时主动关闭连接，让阻塞中的 ReadMessage / WriteMessage 立即返回
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stop()
+
 	var finished = make(chan struct{})
-	var failed = make(chan error)
+	// 带缓冲，避免 reader goroutine 在接收方已返回（如写失败、ctx 到期）时永久阻塞
+	var failed = make(chan error, 1)
 	audioData := make([]byte, 0)
 	go func() {
 		for {
 			receivedType, receivedData, receivedErr := conn.ReadMessage()
 			if receivedErr != nil { //已经断开链接
-				failed <- receivedErr
+				select {
+				case failed <- receivedErr:
+				case <-ctx.Done():
+				}
 				return
 			}
 
@@ -337,7 +360,10 @@ func (c *Communicate) Stream() ([]byte, error) {
 			case websocket.TextMessage:
 				textHeader, _, textErr := getHeadersAndData(receivedData)
 				if textErr != nil {
-					failed <- textErr
+					select {
+					case failed <- textErr:
+					case <-ctx.Done():
+					}
 					return
 				}
 				if string(textHeader["Path"]) == "turn.end" {
@@ -346,13 +372,19 @@ func (c *Communicate) Stream() ([]byte, error) {
 				}
 			case websocket.BinaryMessage:
 				if len(receivedData) < 2 {
-					failed <- errors.New("we received a binary message, but it is missing the header length")
+					select {
+					case failed <- errors.New("we received a binary message, but it is missing the header length"):
+					case <-ctx.Done():
+					}
 					return
 				}
 
 				headerLength := binary.BigEndian.Uint16(receivedData[:2])
 				if len(receivedData) < int(headerLength+2) {
-					failed <- errors.New("we received a binary message, but it is missing the audio data")
+					select {
+					case failed <- errors.New("we received a binary message, but it is missing the audio data"):
+					case <-ctx.Done():
+					}
 					return
 				}
 
@@ -365,24 +397,43 @@ func (c *Communicate) Stream() ([]byte, error) {
 
 	err = conn.WriteMessage(websocket.TextMessage, []byte(c.getCommandRequestContent()))
 	if err != nil {
-		return nil, err
+		return nil, contextOrError(ctx, err)
 	}
 
 	err = conn.WriteMessage(websocket.TextMessage, []byte(c.getSSMLRequestContent()))
 	if err != nil {
-		return nil, err
+		return nil, contextOrError(ctx, err)
 	}
 
-	select {
-	case <-finished:
+	finish := func() ([]byte, error) {
 		if len(audioData) == 0 {
 			// 部分已下线语音会静默返回空音频，显式报错而非输出空文件
 			return nil, NoAudioReceived
 		}
 		return audioData, nil
-	case errMessage := <-failed:
-		return nil, errMessage
 	}
+
+	select {
+	case <-finished:
+		return finish()
+	case errMessage := <-failed:
+		return nil, contextOrError(ctx, errMessage)
+	case <-ctx.Done():
+		// ctx 到期与合成完成可能同时发生，优先交付已完成的结果
+		select {
+		case <-finished:
+			return finish()
+		default:
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func contextOrError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }
 
 func (c *Communicate) getCommandRequestContent() string {

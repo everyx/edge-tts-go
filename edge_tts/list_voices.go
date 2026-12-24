@@ -1,6 +1,7 @@
 package edge_tts
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -24,6 +25,11 @@ type VoiceTag struct {
 }
 
 func ListVoices(proxyURL string) ([]Voice, error) {
+	return ListVoicesContext(context.Background(), proxyURL)
+}
+
+// ListVoicesContext 与 ListVoices 相同，但遵守 ctx 的取消与截止时间。
+func ListVoicesContext(ctx context.Context, proxyURL string) ([]Voice, error) {
 	client := resty.New()
 	if len(proxyURL) > 0 {
 		client.SetProxy(proxyURL)
@@ -37,6 +43,7 @@ func ListVoices(proxyURL string) ([]Voice, error) {
 	)
 
 	resp, err := client.R().
+		SetContext(ctx).
 		EnableTrace().
 		SetHeaders(VOICE_HEADERS).
 		Get(voiceListUrl)
