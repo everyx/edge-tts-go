@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -329,9 +330,19 @@ func (c *Communicate) Stream() ([]byte, error) {
 
 // StreamContext 与 Stream 相同，但遵守 ctx 的取消与截止时间；ctx 到期时关闭连接并返回 ctx.Err()。
 func (c *Communicate) StreamContext(ctx context.Context) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := c.StreamContextTo(ctx, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// StreamContextTo 与 StreamContext 相同，但把音频数据按到达顺序写入 w，而不是整体返回。
+// w 的写入错误会中止合成并原样返回；ctx 到期时关闭连接并返回 ctx.Err()。
+func (c *Communicate) StreamContextTo(ctx context.Context, w io.Writer) error {
 	conn, err := c.newWebSocketConn(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer conn.Close()
 
@@ -344,15 +355,18 @@ func (c *Communicate) StreamContext(ctx context.Context) ([]byte, error) {
 	var finished = make(chan struct{})
 	// 带缓冲，避免 reader goroutine 在接收方已返回（如写失败、ctx 到期）时永久阻塞
 	var failed = make(chan error, 1)
-	audioData := make([]byte, 0)
+	var received int64
+	fail := func(err error) {
+		select {
+		case failed <- err:
+		case <-ctx.Done():
+		}
+	}
 	go func() {
 		for {
 			receivedType, receivedData, receivedErr := conn.ReadMessage()
 			if receivedErr != nil { //已经断开链接
-				select {
-				case failed <- receivedErr:
-				case <-ctx.Done():
-				}
+				fail(receivedErr)
 				return
 			}
 
@@ -360,10 +374,7 @@ func (c *Communicate) StreamContext(ctx context.Context) ([]byte, error) {
 			case websocket.TextMessage:
 				textHeader, _, textErr := getHeadersAndData(receivedData)
 				if textErr != nil {
-					select {
-					case failed <- textErr:
-					case <-ctx.Done():
-					}
+					fail(textErr)
 					return
 				}
 				if string(textHeader["Path"]) == "turn.end" {
@@ -372,23 +383,25 @@ func (c *Communicate) StreamContext(ctx context.Context) ([]byte, error) {
 				}
 			case websocket.BinaryMessage:
 				if len(receivedData) < 2 {
-					select {
-					case failed <- errors.New("we received a binary message, but it is missing the header length"):
-					case <-ctx.Done():
-					}
+					fail(errors.New("we received a binary message, but it is missing the header length"))
 					return
 				}
 
 				headerLength := binary.BigEndian.Uint16(receivedData[:2])
 				if len(receivedData) < int(headerLength+2) {
-					select {
-					case failed <- errors.New("we received a binary message, but it is missing the audio data"):
-					case <-ctx.Done():
-					}
+					fail(errors.New("we received a binary message, but it is missing the audio data"))
 					return
 				}
 
-				audioData = append(audioData, receivedData[2+headerLength:]...)
+				audio := receivedData[2+headerLength:]
+				if len(audio) == 0 {
+					continue
+				}
+				if _, writeErr := w.Write(audio); writeErr != nil {
+					fail(writeErr)
+					return
+				}
+				received += int64(len(audio))
 			default:
 				log.Println("recv:", receivedData)
 			}
@@ -397,34 +410,34 @@ func (c *Communicate) StreamContext(ctx context.Context) ([]byte, error) {
 
 	err = conn.WriteMessage(websocket.TextMessage, []byte(c.getCommandRequestContent()))
 	if err != nil {
-		return nil, contextOrError(ctx, err)
+		return contextOrError(ctx, err)
 	}
 
 	err = conn.WriteMessage(websocket.TextMessage, []byte(c.getSSMLRequestContent()))
 	if err != nil {
-		return nil, contextOrError(ctx, err)
+		return contextOrError(ctx, err)
 	}
 
-	finish := func() ([]byte, error) {
-		if len(audioData) == 0 {
-			// 部分已下线语音会静默返回空音频，显式报错而非输出空文件
-			return nil, NoAudioReceived
+	done := func() error {
+		if received == 0 {
+			// 部分已下线语音会静默返回空音频，显式报错而非静默成功
+			return NoAudioReceived
 		}
-		return audioData, nil
+		return nil
 	}
 
 	select {
 	case <-finished:
-		return finish()
+		return done()
 	case errMessage := <-failed:
-		return nil, contextOrError(ctx, errMessage)
+		return contextOrError(ctx, errMessage)
 	case <-ctx.Done():
 		// ctx 到期与合成完成可能同时发生，优先交付已完成的结果
 		select {
 		case <-finished:
-			return finish()
+			return done()
 		default:
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 }

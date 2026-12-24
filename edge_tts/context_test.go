@@ -1,6 +1,7 @@
 package edge_tts
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -59,4 +60,22 @@ func TestTimestampRace(t *testing.T) {
 	}
 	wg.Wait()
 	AdjustClockSkew(-8 * 1000 * 0.001)
+}
+
+func TestStreamContextToAlreadyCanceled(t *testing.T) {
+	c, err := NewCommunicate("hello", SetVoice("zh-CN-YunxiNeural"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var buf bytes.Buffer
+	err = c.StreamContextTo(ctx, &buf)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected no audio, got %d bytes", buf.Len())
+	}
 }
