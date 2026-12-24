@@ -31,7 +31,10 @@ func AdjustClockSkew(skewSeconds float64) {
 
 // GetUnixTimestamp 获取当前Unix时间戳（含时钟偏差校正）
 func GetUnixTimestamp() float64 {
-	return float64(time.Now().UTC().UnixNano())/1e9 + clockSkewSeconds
+	skewMutex.Lock()
+	skew := clockSkewSeconds
+	skewMutex.Unlock()
+	return float64(time.Now().UTC().UnixNano())/1e9 + skew
 }
 
 // ParseRFC2616Date 解析RFC 2616日期字符串
